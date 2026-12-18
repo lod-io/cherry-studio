@@ -2,38 +2,14 @@ import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { isBuiltin } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 
-import { parseSync } from 'oxc-parser'
 import type { InlineConfig } from 'vite'
 
 import { namespace } from '../../src/main/features/plugins/package/official/contracts'
+import { allowedImports, linkPluginEntry } from '../../src/main/features/plugins/package/official/link'
 import { parseOfficialManifest } from '../../src/main/features/plugins/package/official/manifest'
 
 type Side = 'server' | 'ui'
 type Manifest = ReturnType<typeof parseOfficialManifest>
-
-const shared = ['@cherrystudio/plugin-sdk', '@cherrystudio/plugin-sdk/api']
-const hostImports = {
-  server: [
-    ...shared,
-    '@cherrystudio/plugin-sdk/server',
-    '@cherrystudio/plugin-sdk/server/agent',
-    'node:child_process',
-    'node:crypto',
-    'node:fs',
-    'node:fs/promises',
-    'node:path',
-    'node:string_decoder'
-  ],
-  ui: [
-    ...shared,
-    '@cherrystudio/plugin-sdk/ui',
-    '@cherrystudio/plugin-sdk/ui/agent',
-    '@cherrystudio/ui',
-    'react',
-    'react-dom',
-    'react/jsx-runtime'
-  ]
-}
 
 async function compile(options: InlineConfig) {
   const { build } = await import('vite')
@@ -48,7 +24,7 @@ async function bundle(root: string, side: Side, manifest: Manifest) {
   const { normalizePath } = await import('vite')
   const sourceRoot = normalizePath(root) + '/src/'
   const identity = normalizePath(join(root, 'src/identity.ts'))
-  const external = new Set(hostImports[side])
+  const external = allowedImports(side)
   const { dependencies = {} } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
   const contracts = new Set(
     Object.keys(dependencies)
@@ -121,13 +97,7 @@ async function bundle(root: string, side: Side, manifest: Manifest) {
   ) {
     throw new Error(`Expected one ${side} entry using src/identity.ts with a default export`)
   }
-  // Computed import() calls are absent from the bundler's list of resolved dependencies.
-  if (parseSync(entry.fileName, entry.code).module.dynamicImports.length) {
-    throw new Error(`Unexpected dynamic import in ${side} output`)
-  }
-  for (const id of entry.imports) {
-    if (!external.has(id)) throw new Error(`Unexpected external import: ${id}`)
-  }
+  linkPluginEntry(entry.code, external)
   return entry.code
 }
 
