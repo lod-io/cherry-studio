@@ -49,6 +49,7 @@ import {
   writePending
 } from './package/official/OfficialActivation'
 import type { DownloadOptions, OfficialPluginClient, VerifiedPackage } from './package/official/OfficialPluginClient'
+import { OfficialWindows } from './package/official/runtime'
 import { type ParsedPluginPackage, parsePluginPackage } from './package/parser'
 import { type FetchedPluginSource, fetchPluginArchiveBuffer, fetchPluginSource } from './package/sourceFetcher'
 import { applyPluginMcpProjectionTx } from './projection/mcpProjector'
@@ -339,7 +340,9 @@ function buildCatalogItem(row: PluginInstallationRow, metadata: ResolvedPackageM
 @ServicePhase(Phase.WhenReady)
 @DependsOn(['PluginRegistryService', 'McpCatalogService', 'McpRuntimeService'])
 export class PluginManagerService extends BaseService {
+  readonly officialWindows = new OfficialWindows((id) => this.broadcastOfficial(id))
   private activation?: OfficialActivation
+  private recoverInBackground = false
   private official?: OfficialPluginClient
   private readonly officialPreviews = new Map<
     string,
@@ -369,7 +372,7 @@ export class PluginManagerService extends BaseService {
     if (installed.some((row) => row.source === 'official')) await refreshing
     for (const row of installed) {
       if (row.source === 'official' && this.activation) {
-        await this.getPluginLock(row.id).runExclusive(async () => {
+        const recovery = this.getPluginLock(row.id).runExclusive(async () => {
           const current = pluginInstallationService.getById(row.id)
           if (current?.source !== 'official') return
           try {
@@ -379,6 +382,10 @@ export class PluginManagerService extends BaseService {
           }
           this.broadcastOfficial(row.id)
         })
+        // The first renderer might only mount after Main is ready.
+        if (this.recoverInBackground)
+          void recovery.catch(() => logger.warn('Official recovery failed', { pluginId: row.id }))
+        else await recovery
       }
       if (row.installState === 'installed-enabled') continue
       await application.get('McpRuntimeService').reconcilePluginServers(row.id)
@@ -468,11 +475,12 @@ export class PluginManagerService extends BaseService {
   }
 
   /** Main bootstrap supplies the host policy once. Renderer requests cannot choose pins or a transport. */
-  configureOfficialPlugins(client: OfficialPluginClient, prepare: PrepareOfficialPlugin) {
+  configureOfficialPlugins(client: OfficialPluginClient, prepare?: PrepareOfficialPlugin) {
     this.assertAcceptingChanges()
     if (this.official) throw new Error('Official client already configured')
     this.official = client
-    this.activation = new OfficialActivation(client, prepare)
+    this.recoverInBackground = !prepare
+    this.activation = new OfficialActivation(client, prepare ?? this.officialWindows.prepare)
   }
 
   private officialClient() {
@@ -483,7 +491,9 @@ export class PluginManagerService extends BaseService {
 
   private installedSummary(row: PluginInstallationRow): PluginDescriptorSummary {
     const summary = rowToDescriptorSummary(row)
-    return row.source === 'official' ? { ...summary, ...this.activation?.state(row.id) } : summary
+    if (row.source !== 'official') return summary
+    const officialUi = this.officialWindows.ref(row.id)
+    return { ...summary, ...this.activation?.state(row.id), ...(officialUi ? { officialUi } : {}) }
   }
 
   private broadcastOfficial(id: string) {
@@ -1103,6 +1113,7 @@ export class PluginManagerService extends BaseService {
   }
 
   async setEnabled(pluginId: string, enabled: boolean): Promise<PluginDescriptorSummary> {
+    if (!enabled) this.officialWindows.cancelTrial(pluginId)
     return this.getPluginLock(pluginId).runExclusive(async () => {
       const builtin = findBuiltin(pluginId)
       if (builtin) {
@@ -1231,6 +1242,7 @@ export class PluginManagerService extends BaseService {
   }
 
   async uninstall(pluginId: string, options?: { readonly cleanupOnly?: boolean }): Promise<void> {
+    if (!options?.cleanupOnly) this.officialWindows.cancelTrial(pluginId)
     if (findBuiltin(pluginId)) {
       throw new IpcError(IpcErrorCode.VALIDATION_FAILED, `Built-in plugin "${pluginId}" cannot be uninstalled`)
     }
