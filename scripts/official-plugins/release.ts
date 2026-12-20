@@ -124,6 +124,9 @@ async function updateCatalog(action: string, previous: string, out: string, args
 
 async function run([command, ...args]: string[]) {
   const [first, second, ...rest] = args
+  if (command === 'sequence' && args.length === 1) {
+    return (await readCatalogCheckpoint(readRegularFile(first, maxCatalogBytes), publicKeys())).sequence
+  }
   if ((command === 'sign' || command === 'check') && args.length === 2) {
     const release = await packageRelease(first, second, command === 'sign')
     return { tag: releaseTag(release), ...release }
@@ -132,7 +135,7 @@ async function run([command, ...args]: string[]) {
     return updateCatalog(command, first, second, rest)
   }
   throw new Error(
-    'Expected sign|check <archive> <source-sha> or append|renew|revoke|floor <previous-catalog|-> <output> [args]'
+    'Expected sequence <catalog>, sign|check <archive> <source-sha> or append|renew|revoke|floor <previous-catalog|-> <output> [args]'
   )
 }
 

@@ -46,16 +46,20 @@ publish_assets() {
 }
 
 prepare_catalog() {
-  local depth=(--single-branch --depth 1)
-  if [[ ${BOOTSTRAP:-false} == true ]]; then depth=(--single-branch); fi
-  git clone --quiet "${depth[@]}" --branch catalog --no-checkout "https://github.com/$repo.git" "$checkout"
+  local revisions sequence
+  git clone --quiet --single-branch --branch catalog --no-checkout "https://github.com/$repo.git" "$checkout"
   git -C "$checkout" read-tree HEAD
+  # Each publication advances the signed sequence once. Count all reachable changes, including reverted ones.
+  revisions=$(git -C "$checkout" rev-list --full-history --count HEAD -- catalog.json)
   if [[ ${BOOTSTRAP:-false} == true ]]; then
-    local last
-    last=$(git -C "$checkout" log -1 --format=%H -- catalog.json)
-    [[ $ACTION == append && -z $last ]] || exit 1
+    [[ $ACTION == append && $revisions == 0 ]] || exit 1
   else
     git -C "$checkout" show HEAD:catalog.json > "$work/previous.json"
+    sequence=$("${cli[@]}" sequence "$work/previous.json")
+    if [[ $sequence != "$revisions" ]]; then
+      echo "Signed catalog sequence $sequence disagrees with $revisions catalog revisions" >&2
+      exit 1
+    fi
   fi
 }
 

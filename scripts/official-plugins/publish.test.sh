@@ -30,7 +30,10 @@ while [[ $1 != -o ]]; do shift; done
 url=${!#}
 case "$url" in
   https://raw.githubusercontent.com/*) git -C "$fixture/remote" show HEAD:catalog.json > "$2" ;;
-  https://github.com/*) echo "https://release-assets.githubusercontent.com/${url##*/}" ;;
+  https://github.com/*)
+    [[ $(cat "$fixture/draft") == false ]] || { echo "Draft assets are private" >&2; exit 1; }
+    echo "https://release-assets.githubusercontent.com/${url##*/}"
+    ;;
   https://release-assets.githubusercontent.com/*) cp "$fixture/assets/${url##*/}" "$2" ;;
   *) exit 1 ;;
 esac
@@ -70,6 +73,7 @@ expect_failure() {
 export ACTION=append BOOTSTRAP=true
 stage first
 run_step assets "$package"
+[[ $(cat "$fixture/draft") == false ]]
 sign_catalog
 run_step push
 first=$(git -C "$fixture/remote" rev-parse HEAD)
@@ -100,3 +104,22 @@ export RUNNER_TEMP="$delayed"
 expect_failure run_step push
 [[ $(git -C "$fixture/remote" rev-parse HEAD) == "$winner" ]]
 echo 'Release, anonymous readback, retry and competing catalog checks passed'
+
+# A revert followed by an unrelated commit must not launder a revoked digest through renewal.
+remote_git() { git -C "$fixture/remote" "$@"; }
+export ACTION=renew
+stage after-revocation
+sign_catalog
+revert=$(remote_git commit-tree "$first^{tree}" -p "$winner" -m revert)
+tip=$(remote_git commit-tree "$first^{tree}" -p "$revert" -m unrelated)
+remote_git update-ref refs/heads/catalog "$tip" "$winner"
+expect_failure stage rolled-back
+
+# A merge can keep the empty parent's tree while the other parent contains a signed catalog.
+root=$(remote_git rev-parse "$first^")
+empty=$(remote_git commit-tree "$root^{tree}" -p "$root" -m empty)
+merge=$(remote_git commit-tree "$root^{tree}" -p "$empty" -p "$tip" -m merge)
+remote_git update-ref refs/heads/catalog "$merge" "$tip"
+export ACTION=append BOOTSTRAP=true
+expect_failure stage hidden-history
+echo 'Catalog rollback and hidden merge history rejected'

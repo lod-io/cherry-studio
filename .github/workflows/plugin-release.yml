@@ -23,7 +23,7 @@ permissions:
   contents: read
 concurrency:
   group: official-plugin-publication
-  cancel-in-progress: false
+  queue: max
 
 env:
   PLUGIN_NATIVE_PUBLIC_KEY: ${{ vars.PLUGIN_NATIVE_PUBLIC_KEY }}
