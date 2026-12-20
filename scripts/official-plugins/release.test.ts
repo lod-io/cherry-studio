@@ -4,10 +4,17 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+import { FlattenedSign } from 'jose'
 import { expect, it, onTestFinished } from 'vitest'
 
 import { packOfficialArchive } from '../../src/main/features/plugins/package/official/archive'
-import { verifyCatalog, verifyOfficialRelease } from '../../src/main/features/plugins/package/official/trust'
+import type { Catalog } from '../../src/main/features/plugins/package/official/contracts'
+import {
+  assetUrl,
+  headers,
+  verifyCatalog,
+  verifyOfficialRelease
+} from '../../src/main/features/plugins/package/official/trust'
 
 const native = generateKeyPairSync('ed25519')
 const catalog = generateKeyPairSync('ed25519')
@@ -27,6 +34,13 @@ function cli(key: KeyObject | undefined, ...args: string[]) {
     })
   )
 }
+async function checkpoint(path: string, value: Catalog) {
+  const signed = await new FlattenedSign(Buffer.from(JSON.stringify(value)))
+    .setProtectedHeader(headers.catalog)
+    .sign(catalog.privateKey)
+  writeFileSync(path, JSON.stringify(signed))
+}
+
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'plugin-release-'))
   onTestFinished(() => rmSync(dir, { recursive: true, force: true }))
@@ -66,9 +80,13 @@ it('creates detached signatures and publishes a catalog that the host can renew 
   } as const
   expect((await verifyOfficialRelease(input)).sha256).toBe(archive.sha256)
   const renewed = out + '.new'
+  const expired = { ...(await verifyCatalog(input.catalog, keys)), expiresAt: 1 }
+  await checkpoint(out, expired)
   cli(catalog.privateKey, 'renew', out, renewed)
   const previous = readFileSync(renewed)
-  expect((await verifyCatalog(previous, keys, input.catalog)).sequence).toBe(2)
+  const refreshed = await verifyCatalog(previous, keys, readFileSync(out))
+  expect(refreshed.sequence).toBe(2)
+  expect(refreshed.expiresAt).toBeGreaterThan(expired.expiresAt)
   cli(catalog.privateKey, 'revoke', renewed, out + '.revoked', pluginId, archive.sha256)
   await expect(verifyOfficialRelease({ ...input, previous, catalog: readFileSync(out + '.revoked') })).rejects.toThrow(
     'unavailable'
@@ -87,4 +105,38 @@ it('refuses wrong roles, changed source and version reuse without writing a cand
   cli(catalog.privateKey, 'append', '-', out, path, sha)
   expect(() => cli(catalog.privateKey, 'append', out, out + '.next', path, sha)).toThrow('Invalid release target')
   expect(existsSync(out + '.next')).toBe(false)
+}, 60000)
+
+it('raises the floor only to a published version and keeps it on rollback attempts', async () => {
+  const { archive, path, out } = fixture()
+  const { pluginId, version } = archive.manifest
+  cli(native.privateKey, 'sign', path, sha)
+  cli(catalog.privateKey, 'append', '-', out, path, sha)
+  const current = await verifyCatalog(readFileSync(out), keys)
+  const next = '2.0.0'
+  current.releases.push({ ...current.releases[0], version: next, assetUrl: assetUrl({ pluginId, version: next }) })
+  await checkpoint(out, current)
+  const raised = out + '.raised'
+  expect(() => cli(catalog.privateKey, 'floor', out, raised, pluginId, '3.0.0')).toThrow('Unknown floor')
+  cli(catalog.privateKey, 'floor', out, raised, pluginId, next)
+  expect((await verifyCatalog(readFileSync(raised), keys, readFileSync(out))).minimumSafeVersions[pluginId]).toBe(next)
+  expect(() => cli(catalog.privateKey, 'floor', raised, out + '.lower', pluginId, version)).toThrow('rollback')
+  expect(existsSync(out + '.lower')).toBe(false)
+}, 60000)
+
+it('rejects an append that would consume emergency revocation space', async () => {
+  const { archive, path, out } = fixture()
+  const { pluginId } = archive.manifest
+  cli(native.privateKey, 'sign', path, sha)
+  cli(catalog.privateKey, 'append', '-', out, path, sha)
+  const current = await verifyCatalog(readFileSync(out), keys)
+  const [release] = current.releases
+  current.releases = Array.from({ length: 2800 }, (_, i) => {
+    const version = '0.1.' + i
+    return { ...release, version, assetUrl: assetUrl({ pluginId, version }), sha256: i.toString(16).padStart(64, '0') }
+  })
+  await checkpoint(out, current)
+  expect(() => cli(catalog.privateKey, 'append', out, out + '.full', path, sha)).toThrow('revocation')
+  expect(existsSync(out + '.full')).toBe(false)
+  cli(catalog.privateKey, 'revoke', out, out + '.revoked', pluginId, current.releases[0].sha256)
 }, 60000)

@@ -103,7 +103,20 @@ async function updateCatalog(action: string, previous: string, out: string, args
   }
   current.sequence++
   current.expiresAt = Math.floor(Date.now() / 1000) + 30 * 86400
-  const signed = Buffer.from(JSON.stringify(await sign('catalog', Buffer.from(JSON.stringify(current)))))
+  const envelope = await sign('catalog', Buffer.from(JSON.stringify(current)))
+  if (action === 'append' || action === 'floor') {
+    // Leave room to revoke every remaining digest, even across sequence digit boundaries.
+    const revoked = new Set(current.revocations.map((r) => r.pluginId + ':' + r.sha256))
+    const revocations = [...current.revocations]
+    for (const { pluginId, sha256 } of current.releases) {
+      if (!revoked.has(pluginId + ':' + sha256)) revocations.push({ pluginId, sha256 })
+    }
+    const worstCase = { ...current, sequence: Number.MAX_SAFE_INTEGER, expiresAt: Number.MAX_SAFE_INTEGER, revocations }
+    const payload = Buffer.from(JSON.stringify(worstCase)).toString('base64url')
+    if (Buffer.byteLength(JSON.stringify({ ...envelope, payload })) > maxCatalogBytes)
+      throw new Error('Insufficient catalog space for emergency revocations')
+  }
+  const signed = Buffer.from(JSON.stringify(envelope))
   await verifyCatalog(signed, keys, checkpoint)
   writeFileSync(out, signed, { flag: 'wx' })
   return { sequence: current.sequence, expiresAt: current.expiresAt }

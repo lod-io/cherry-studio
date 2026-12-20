@@ -59,7 +59,7 @@ function describe(files: ReadonlyMap<string, Uint8Array>, target?: PluginTarget)
       return { path, length: data.byteLength, sha256: sha256(data) }
     })
   const fileName = `${manifest.pluginId}-${manifest.version}.cherry`
-  if (fileName.length > 255) throw new Error('Package filename too long')
+  if (Buffer.byteLength(fileName + '.jws') > 255) throw new Error('Package filename too long')
   return { manifest, inventory, fileName }
 }
 
